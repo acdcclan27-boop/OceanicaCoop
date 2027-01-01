@@ -87,6 +87,65 @@ function createWorld() {
   };
 }
 
+function copyJsonWithinLimit(value, maxBytes) {
+  try {
+    const text = JSON.stringify(value);
+    if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > maxBytes) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function copyWorldArray(value, maxItems, maxBytes) {
+  if (!Array.isArray(value)) return [];
+  const result = [];
+  let usedBytes = 2;
+  for (const item of value.slice(0, maxItems)) {
+    const copy = copyJsonWithinLimit(item, 8192);
+    if (copy === null) continue;
+    const size = Buffer.byteLength(JSON.stringify(copy), 'utf8') + 1;
+    if (usedBytes + size > maxBytes) break;
+    result.push(copy);
+    usedBytes += size;
+  }
+  return result;
+}
+
+function copyWorldRecord(value, maxEntries, maxBytes) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const result = {};
+  let usedBytes = 2;
+  for (const [key, item] of Object.entries(value).slice(0, maxEntries)) {
+    if (!key || key.length > 120 || ['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+    if (!Number.isFinite(item)) continue;
+    const size = Buffer.byteLength(JSON.stringify(key) + ':' + JSON.stringify(item), 'utf8') + 1;
+    if (usedBytes + size > maxBytes) break;
+    result[key] = item;
+    usedBytes += size;
+  }
+  return result;
+}
+
+function importWorldSnapshot(source) {
+  const world = createWorld();
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return world;
+  if (Number.isSafeInteger(source.seed) && source.seed > 0 && source.seed <= 2_147_483_647) world.seed = source.seed;
+  if (Number.isInteger(source.color)) world.color = Math.max(0, Math.min(7, source.color));
+  world.b = copyWorldArray(source.b, 5000, 300 * 1024).filter((item) => Array.isArray(item));
+  world.cut = copyWorldRecord(source.cut, 10_000, 80 * 1024);
+  world.d = copyWorldArray(source.d, 2500, 80 * 1024).filter((item) => Array.isArray(item));
+  if (Number.isFinite(source.time)) world.time = Math.max(0, Math.min(1440, source.time));
+  for (const key of ['hp', 'fuel', 'bf', 'wellT']) {
+    if (Number.isFinite(source[key])) world[key] = Math.max(0, Math.min(1_000_000, source[key]));
+  }
+  for (const key of ['tr', 'bt']) {
+    if (source[key] == null) world[key] = null;
+    else world[key] = copyJsonWithinLimit(source[key], 16 * 1024);
+  }
+  return world;
+}
+
 function sameArray(a, b) {
   return Array.isArray(a) && Array.isArray(b) &&
     a.length === b.length && a.every((value, i) => {
@@ -216,7 +275,7 @@ function handleMessage(ws, message) {
       maxPlayers: Math.max(2, Math.min(16, Number.parseInt(message.maxPlayers, 10) || 4)),
       host: ws,
       members: new Set(),
-      world: createWorld()
+      world: importWorldSnapshot(message.world)
     };
     rooms.set(room.code, room);
     enterRoom(ws, room);
@@ -380,7 +439,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocket.Server({
   server,
   path: '/ws',
-  maxPayload: 32 * 1024,
+  maxPayload: 512 * 1024,
   perMessageDeflate: false
 });
 
